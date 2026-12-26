@@ -37,6 +37,9 @@ const findingsList = document.getElementById("findings-list");
 let currentFindings = [];
 let currentUrl = "";
 let currentScreenshot = "";
+let currentSections = [];
+let currentCoverage = "";
+let scannedTabId = null;
 
 function setStatus(label, type, message) {
   statusBadge.textContent = label;
@@ -101,57 +104,200 @@ function sendTabMessage(tabId, message) {
 }
 
 scanBtn.addEventListener("click", async () => {
+  const merged = new Map();
+  const seen = new Set();
+  const MAX_SECTIONS = 40;
+  const MAX_REQUESTS = 80;
+
+  let tab;
+  let original;
+  let complete = false;
+  let requests = 0;
+  let reason = "Section limit reached.";
+
+  scanBtn.disabled = true;
+  currentFindings = [];
+  currentSections = [];
+  currentScreenshot = "";
+  currentCoverage = "";
+  renderFindings([]);
+
   try {
-    scanBtn.disabled = true;
-    setStatus("Scanning", "scanning", "Capturing viewport and inspecting DOM...");
-
-    const tab = await getActiveTab();
+    tab = await getActiveTab();
+    scannedTabId = tab.id;
     currentUrl = tab.url || "";
-    currentScreenshot = await captureScreenshot(tab.windowId);
 
-    // Ask Person 2's content.js to tag interactive elements and return them
-    const domResult = await sendTabMessage(tab.id, { type: "COLLECT_ELEMENTS" });
-    const elements = domResult?.elements || [];
-
-    let data;
-    if (USE_MOCK) {
-      data = MOCK_RESPONSE;
-    } else {
-      const response = await fetch(`${API_BASE_URL}/scan`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: currentUrl,
-          screenshot_base64: currentScreenshot,
-          elements
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error(`Backend returned ${response.status}`);
-      }
-      data = await response.json();
-    }
-
-    currentFindings = data.findings || [];
-    renderFindings(currentFindings);
-
-    // Tell content.js to draw the glowing red highlight boxes
-    await sendTabMessage(tab.id, {
-      type: "HIGHLIGHT_FINDINGS",
-      findings: currentFindings
+    original = await sendTabMessage(tab.id, {
+      type: "NB_PAGE_INFO"
     });
 
-    setStatus(
-      "Scanned",
-      "done",
-      currentFindings.length > 0
-        ? `Found ${currentFindings.length} dark pattern(s). Ready to auto-fix.`
-        : "No dark patterns detected on this viewport."
-    );
+    if (!original) {
+      throw new Error("Refresh the webpage and try again.");
+    }
+
+    if (USE_MOCK) {
+      throw new Error("Disable mock mode first.");
+    }
+
+    const plan = await sendTabMessage(tab.id, {
+      type: "NB_TARGET_PLAN"
+    });
+
+    if (!plan || !Array.isArray(plan.targets)) {
+      throw new Error("Refresh the webpage and try again.");
+    }
+
+    for (let i = 0; i < Math.min(MAX_SECTIONS, plan.targets.length); i++) {
+      setStatus(
+        "Scanning",
+        "scanning",
+        `Scanning purchase area ${i + 1}/${plan.targets.length}...`
+      );
+
+      const active = await getActiveTab();
+
+      if (active.id !== tab.id || active.url !== currentUrl) {
+        throw new Error("The active webpage changed.");
+      }
+
+      const view = await sendTabMessage(tab.id, {
+        type: "NB_TARGET_SCROLL",
+        id: plan.targets[i].id
+      });
+
+      if (!view || view.missing) {
+        throw new Error("Purchase area changed during scanning.");
+      }
+
+      const dom = await sendTabMessage(tab.id, {
+        type: "NB_COLLECT_VIEWPORT"
+      });
+
+      if (!dom) throw new Error("Could not collect webpage elements.");
+
+      const elements = (dom.elements || [])
+        .filter(e => !seen.has(e.id));
+
+      if (!elements.length) continue;
+
+      const screenshot = await captureScreenshot(tab.windowId);
+
+      const section = {
+        y: view.scrollY,
+        screenshot: screenshot,
+        analyzed: false
+      };
+
+      currentSections.push(section);
+
+      if (!currentScreenshot) {
+        currentScreenshot = screenshot;
+      }
+
+
+      const batches = [];
+
+      for (let j = 0; j < elements.length; j += 80) {
+        batches.push(elements.slice(j, j + 80));
+      }
+
+      if (!batches.length) batches.push([]);
+
+      for (const batch of batches) {
+        if (requests >= MAX_REQUESTS) {
+          throw new Error("API request limit reached.");
+        }
+
+        requests++;
+
+        const response = await fetch(`${API_BASE_URL}/scan`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: currentUrl,
+            screenshot_base64: screenshot,
+            elements: batch
+          })
+        });
+
+        if (!response.ok) {
+          throw new Error(`Backend returned ${response.status}`);
+        }
+
+        const data = await response.json();
+
+        if (!Array.isArray(data.findings)) {
+          throw new Error("Invalid scan response.");
+        }
+
+        const validIds = new Set(batch.map(e => e.id));
+
+        batch.forEach(e => seen.add(e.id));
+
+        for (const finding of data.findings) {
+          if (!validIds.has(finding.element_id)) continue;
+
+          const key = `${finding.element_id}:${finding.pattern}`;
+
+          if (!merged.has(key)) {
+            merged.set(key, finding);
+          }
+        }
+      }
+
+      section.analyzed = true;
+
+    }
+
+    complete = plan.targets.length <= MAX_SECTIONS &&
+      plan.ids.every(id => seen.has(id));
+
+    reason = plan.targets.length === 0
+      ? "No matching purchase or payment controls found."
+      : complete
+        ? "Relevant purchase and payment areas checked."
+        : "Some planned controls were not reached.";
+
   } catch (err) {
-    setStatus("Error", "error", err.message || "Scan failed.");
+    reason = err.message || "Scan failed.";
   } finally {
+    currentFindings = Array.from(merged.values());
+
+    if (tab && original) {
+      try {
+        const active = await getActiveTab();
+
+        if (active.id === tab.id && active.url === currentUrl) {
+          await sendTabMessage(tab.id, {
+            type: "NB_SCROLL_TO",
+            y: original.scrollY,
+            x: original.scrollX
+          });
+
+          await sendTabMessage(tab.id, {
+            type: "HIGHLIGHT_FINDINGS",
+            findings: currentFindings
+          });
+        }
+      } catch (_) {}
+    }
+
+    const count = currentSections.filter(s => s.analyzed).length;
+
+    currentCoverage =
+      `${complete ? "Targeted" : "Partial targeted"} scan: ` +
+      `${count} sections analyzed, ${seen.size} unique elements. ${reason}`;
+
+    renderFindings(currentFindings);
+
+    exportBtn.disabled = currentSections.length === 0;
+
+    setStatus(
+      complete ? "Scanned" : "Partial",
+      complete ? "done" : "error",
+      `${currentFindings.length} suspected patterns. ${currentCoverage}`
+    );
+
     scanBtn.disabled = false;
   }
 });
@@ -204,7 +350,42 @@ exportBtn.addEventListener("click", async () => {
     });
 
     if (!response.ok) throw new Error(`Report endpoint returned ${response.status}`);
-    const html = await response.text();
+    const rawHtml = await response.text();
+    const doc = new DOMParser().parseFromString(rawHtml, "text/html");
+
+    const section = doc.createElement("section");
+    section.style.padding = "24px";
+
+    const heading = doc.createElement("h2");
+    heading.textContent = "Purchase and Payment Scan Evidence";
+    section.appendChild(heading);
+
+    const coverage = doc.createElement("p");
+    coverage.textContent = currentCoverage;
+    section.appendChild(coverage);
+
+    currentSections.forEach((item, index) => {
+      const figure = doc.createElement("figure");
+      figure.style.margin = "24px 0";
+      figure.style.breakInside = "avoid";
+
+      const caption = doc.createElement("h3");
+      caption.textContent =
+        `Section ${index + 1} - Scroll position ${item.y}px` +
+        (item.analyzed ? "" : " (not fully analyzed)");
+
+      const img = doc.createElement("img");
+      img.src = item.screenshot;
+      img.style.width = "100%";
+
+      figure.appendChild(caption);
+      figure.appendChild(img);
+      section.appendChild(figure);
+    });
+
+    doc.body.appendChild(section);
+
+    const html = "<!DOCTYPE html>" + doc.documentElement.outerHTML;
     const blob = new Blob([html], { type: "text/html" });
     const url = URL.createObjectURL(blob);
     chrome.tabs.create({ url });
