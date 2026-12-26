@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NoBait</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <span class="dot"></span>
+        <h1>NoBait</h1>
+      </div>
+      <span id="status-badge" class="badge idle">Ready</span>
+    </header>
+
+    <section class="stats">
+      <div class="stat-card">
+        <span class="stat-label">Dark Patterns</span>
+        <span id="pattern-count" class="stat-value">0</span>
+      </div>
+      <div class="stat-card highlight">
+        <span class="stat-label">₹ Saved</span>
+        <span id="savings-count" class="stat-value">₹0</span>
+      </div>
+    </section>
+
+    <section class="actions">
+      <button id="scan-btn" class="btn primary">Scan Page</button>
+      <button id="fix-btn" class="btn secondary" disabled>Auto-Fix All</button>
+      <button id="export-btn" class="btn outline" disabled>Export Audit Report</button>
+    </section>
+
+    <section id="findings-section" class="findings hidden">
+      <h2>Detected Issues</h2>
+      <ul id="findings-list" class="findings-list"></ul>
+    </section>
+
+    <footer class="footer">
+      <span id="status-text">Open any checkout or pricing page to scan.</span>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
