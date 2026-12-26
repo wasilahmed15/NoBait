@@ -1,5 +1,5 @@
 const API_BASE_URL = "http://localhost:8000"; // Replace with Person 3's Render/Railway URL
-const USE_MOCK = true; // Set to false once backend is running
+const USE_MOCK = false; // Set to false once backend is running
 
 const MOCK_RESPONSE = {
   findings: [

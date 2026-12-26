@@ -97,7 +97,7 @@ async def _call_gemini(url: str, screenshot_base64: str, elements: List[Dict[str
         )
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
