@@ -43,7 +43,12 @@ Rules:
   - "neutralize_text" (for confirm-shaming or trick wording; provide clean neutral replacement_text)
   - "highlight" (for drip pricing, false urgency, interface interference, etc.; set replacement_text to null)
 - "estimated_savings" must be a number in INR (0 if no direct monetary add-on is visible).
-- Prioritize purchase controls, payment options and cart evidence.
+- Analyze the website according to its actual purpose and context.
+- Support shopping, booking, subscriptions, social platforms, consent interfaces and general websites.
+- Examine cancellation flows, forced opt-ins, misleading wording, disguised advertisements, unnecessary charges and preselected choices.
+- Do not classify ordinary buttons, advertisements, discounts, consent choices or offers as deceptive without supporting evidence.
+- Do not claim a pattern that requires interaction history based only on a single screenshot.
+- Recommend safe and reversible actions only when the evidence supports them.
 - Examine cart quantities, subtotals, optional paid extras, insurance, subscriptions and additional charges.
 - Ordinary products already present in a cart are not proof of Basket Sneaking.
 - Detect Basket Sneaking only when there is concrete evidence of an unauthorized addition or a preselected paid add-on.
