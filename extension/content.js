@@ -151,7 +151,7 @@
     } catch (_) { return false; }
   }
   function pageStage() {
-    if (isCartRoute(location.href)) return "Cart";
+    if (isCartRoute(location.href) || document.querySelector("#sc-active-cart,#activeCartViewForm")) return "Cart";
     if (isCheckoutRoute(location.href)) return "Checkout";
     const heading=cleanText(document.querySelector("main h1,h1")?.innerText,100);
     if (/^(?:your |shopping )?(?:cart|basket|bag)(?:\s*\(\d+\))?$/i.test(heading)) return "Cart";
@@ -217,6 +217,22 @@
         if(raw.length>0&&raw.length<=250&&/subtotal|order total|delivery (?:fee|charge)|shipping (?:fee|charge)|convenience fee|service fee|tax/i.test(raw)&&MONEY.test(raw)&&!el.querySelector("button,input,select")&&isVisible(el)&&!el.closest(EXCLUDED))summaries.add(el);
       }
     }
+    // Infer line-item containers on storefronts whose rows have no cart-specific class.
+    if(pageStage()==="Cart"){
+      const base=document.querySelector("#sc-active-cart,#activeCartViewForm,main,[role=main]")||document.body;
+      for(const control of base.querySelectorAll('button,select,input,[role=button],a[href]')){
+        if(control.closest(EXCLUDED)||!ROW_SIGNAL.test([control.name,control.title,control.getAttribute("aria-label"),control.innerText].join(" ")))continue;
+        let box=control.parentElement;
+        for(let i=0;box&&box!==base&&i<8;i++,box=box.parentElement){
+          if(box.closest(EXCLUDED)||box.matches("body,main,form,section"))break;
+          const t=box.innerText||"";
+          if(t.length>2200)break;
+          if(MONEY.test(t)&&box.querySelector('img,a[href],h2,h3,[data-asin]')&&box.querySelectorAll('.sc-list-item,.cart-item,[data-itemid]').length<2){
+            rowCandidates.add(box);break;
+          }
+        }
+      }
+    }
     const rows=[];
     for(const el of rowCandidates){
       if(!isVisible(el)||el.closest(EXCLUDED)||el.matches("main,section,aside,ul,ol,table,[role=list]"))continue;
@@ -227,11 +243,13 @@
       const explicit=el.matches(".sc-list-item,.cart-item,.basket-item,.line-item,[data-itemid],[data-cart-item-id]")||
         /(?:cart|basket|line)[-_ ]?item(?:\b|[-_])/i.test(attrs);
       const controls=Array.from(el.querySelectorAll("button,input,select,[role=button]")).slice(0,15).map(x=>getControlLabel(x)).join(" ");
-      if((explicit && (MONEY.test(raw)||ROW_SIGNAL.test(raw+" "+controls))) || (MONEY.test(raw)&&ROW_SIGNAL.test(raw+" "+controls)))rows.push(el);
+      if((el.matches(".sc-list-item[data-asin],.sc-list-item[data-itemid]")&&el.closest("#sc-active-cart,#activeCartViewForm")) || (explicit && (MONEY.test(raw)||ROW_SIGNAL.test(raw+" "+controls))) || (MONEY.test(raw)&&ROW_SIGNAL.test(raw+" "+controls)))rows.push(el);
     }
     // Prefer distinct line items over wrappers that contain several rows.
-    const ordered=rows.filter(el=>!rows.some(other=>other!==el&&el.contains(other)&&
-      rows.some(third=>third!==el&&third!==other&&el.contains(third)&&!other.contains(third)&&!third.contains(other))));
+    const direct=rows.filter(el=>el.matches(".sc-list-item[data-asin],.sc-list-item[data-itemid]")&&el.closest("#sc-active-cart,#activeCartViewForm"));
+    const filtered=rows.filter(el=>!direct.some(d=>d!==el&&(d.contains(el)||el.contains(d))));
+    const ordered=filtered.filter(el=>!filtered.some(other=>other!==el&&el.contains(other)&&
+      filtered.some(third=>third!==el&&third!==other&&el.contains(third)&&!other.contains(third)&&!third.contains(other))));
     const distinct=[];
     for(const el of ordered){
       if(distinct.some(x=>x.contains(el)||el.contains(x)))continue;
@@ -768,7 +786,130 @@
     d.oncancel=()=>host.remove();update();d.showModal();
   }
 
+  let progressHost,progressTimer;
+  function cartProgress(message,final){
+    if(!progressHost?.isConnected){
+      progressHost=document.createElement("aside");
+      progressHost.style.cssText="position:fixed!important;bottom:20px!important;right:18px!important;z-index:2147483647!important;pointer-events:none!important";
+      const root=progressHost.attachShadow({mode:"open"});
+      const text=document.createElement("div");
+      text.setAttribute("role","status");
+      text.style.cssText="background:#10141c;color:#fff;border:1px solid #37ca9c;border-radius:12px;box-shadow:0 4px 24px #0004;padding:14px 18px;max-width:310px;font:14px/1.45 system-ui";
+      root.append(text);document.documentElement.append(progressHost);
+    }
+    progressHost.shadowRoot.firstChild.textContent="NoBait · "+message;
+    clearTimeout(progressTimer);
+    progressTimer=setTimeout(()=>progressHost?.remove(),final?12000:40000);
+  }
+  // Page-only result panel. It has no cart controls or access to payment fields.
+  let pagePanelCleanup;
+  function showPageSummary(m,reply){
+    pagePanelCleanup?.();
+    const host=document.createElement("div");
+    document.documentElement.append(host);
+    const root=host.attachShadow({mode:"closed"});
+    function add(tag,parent,text,cls){
+      const el=document.createElement(tag);
+      if(text!==undefined)el.textContent=text;
+      if(cls)el.className=cls;
+      parent.append(el);
+      return el;
+    }
+    add("style",root,`
+      :host{all:initial!important}
+      dialog,button{font:14px/1.45 system-ui,sans-serif}
+      dialog{color-scheme:dark;color:#f4f6fa;background:#101217;border:1px solid #353b47;border-radius:18px;padding:20px;width:min(425px,85vw);max-height:82vh;box-shadow:0 22px 85px #0009;overflow:auto}
+      dialog::backdrop{background:#06091488}
+      header,.stats,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+      h2{margin:0;font-size:19px}h3{margin:16px 0 7px;font-size:14px}
+      small,p{color:#bbc4d2;font-size:13px;margin:5px 0;overflow-wrap:anywhere}
+      .stats{margin:15px 0 9px;align-items:stretch}
+      article{background:#191e27;padding:12px;border-radius:10px;min-width:0;flex:1}
+      strong{font-size:24px;display:block;overflow-wrap:anywhere}
+      .green{color:#5ae0af}
+      section{max-height:35vh;overflow:auto}
+      .issue{border-left:3px solid #f65d60;padding:5px 10px;margin:10px 0;background:#191e27;overflow-wrap:anywhere}
+      .medium{border-left-color:#ffbd58}.low{border-left-color:#99b4d9}
+      button{background:#df363b;color:white;border:none;border-radius:9px;padding:10px 15px;cursor:pointer;font-weight:650}
+      button:focus-visible{outline:3px solid #7bcfff}
+      .close{background:transparent;padding:3px 8px;font-size:20px}
+      .reopen{position:fixed;bottom:18px;left:18px;z-index:2147483647;color:white;background:#171b23;border:1px solid #64748b;box-shadow:0 4px 20px #0004}
+      footer{border-top:1px solid #353b47;margin-top:14px;padding-top:12px}
+      [hidden]{display:none!important}
+    `);
+    const money=p=>"₹"+(p/100).toLocaleString("en-IN",{maximumFractionDigits:2});
+    const d=add("dialog",root);
+    d.setAttribute("aria-label","NoBait main page results");
+    const header=add("header",d);
+    add("h2",header,"NoBait · This page");
+    const close=add("button",header,"×","close");
+    close.setAttribute("aria-label","Close page results");
+    const stats=add("div",d,undefined,"stats");
+    function stat(label,value,cls){
+      const tile=add("article",stats);
+      add("small",tile,label);add("strong",tile,value,cls);
+    }
+    stat("Suspected patterns",m.analyzed?String(m.findings.length):"—");
+    stat("Potential savings",m.total?money(m.total):"—","green");
+    add("p",d,m.complete?m.analyzed+" purchase controls analyzed.":("Partial scan · "+m.reason));
+    const body=add("section",d);
+    if(m.charges.length){
+      add("h3",body,"Optional charges to review");
+      for(const c of m.charges){
+        add("b",body,c.label+" · "+(c.conflict?"Check price":money(c.paise)),"green");
+        add("p",body,c.conflict?"Different prices found. Excluded from the total.":c.example);
+      }
+      add("p",body,"Each category counts once. Savings depend on whether you can remove the extra.");
+    }else add("p",body,"No clearly priced optional charge identified.");
+    if(m.findings.length)add("h3",body,"What to check");
+    for(const f of m.findings){
+      const box=add("div",body,undefined,"issue "+f.severity);
+      add("b",box,f.pattern+" · "+f.severity);
+      add("p",box,f.explanation);
+    }
+    if(!m.findings.length&&m.analyzed)add("p",body,"No suspected patterns found in the controls checked.");
+    const footer=add("footer",d),hint=add("small",footer);
+    const go=add("button",footer,"Continue scan");
+    const again=add("button",root,"NoBait · Page results","reopen");
+    again.hidden=true;
+    let done=false,seconds=10,timer;
+    const finish=()=>{
+      clearInterval(timer);
+      if(d.open)d.close();
+      again.hidden=false;
+      if(!done){done=true;reply({ok:true});}
+    };
+    pagePanelCleanup=()=>{finish();host.remove();};
+    close.onclick=go.onclick=finish;
+    d.oncancel=e=>{e.preventDefault();finish();};
+    again.onclick=()=>{
+      again.hidden=true;go.textContent="Close";
+      hint.textContent="Results from this page only.";d.showModal();
+    };
+    hint.textContent="Scan continues in 10s";
+    try{d.showModal();}catch{pagePanelCleanup();return;}
+    timer=setInterval(()=>{
+      seconds--;
+      if(seconds<=0)finish();
+      else hint.textContent="Scan continues in "+seconds+"s";
+    },1000);
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if(message.type==="NB_PAGE_SUMMARY"){
+      try{showPageSummary(message,sendResponse);}catch{sendResponse({ok:false});}
+      return true;
+    }
+    if(message.type==="NB_CART_PROGRESS"){cartProgress(message.text,message.final);sendResponse({ok:true});return false;}
+    if(message.type==="NB_CART_READY"){
+      try{
+        const count=getCartEvidenceElements().filter(e=>cartRows.has(e)).length;
+        const empty=!!document.querySelector("#sc-empty-cart,[data-testid=empty-cart],.cart-empty")||
+          /your (?:amazon )?(?:shopping )?(?:cart|basket|bag) is empty/i.test(document.querySelector("h1,h2")?.innerText||"");
+        sendResponse({count,empty,stage:pageStage()});
+      }catch(err){sendResponse({error:err.message});}
+      return false;
+    }
     if(message.type==="NB_CART_REVIEW"){showCartReview(message);sendResponse({ok:true});return true;}
     if (message.type === "NB_FLOW_INFO") { sendResponse(findFlow()); return true; }
     if (message.type === "NB_EVIDENCE_SAFE") { sendResponse({safe:evidenceSafe()}); return true; }
@@ -893,6 +1034,7 @@
     }
 
     if (message.type === "NB_PAGE_INFO") {
+      pagePanelCleanup?.();pagePanelCleanup=undefined;
       reviewHost?.remove();
       clearOldOverlays();
       sendResponse(getPageInfo());
