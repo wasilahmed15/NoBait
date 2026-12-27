@@ -33,6 +33,13 @@ async function save(job, message) {
 
 async function activeTab(job, expectedUrl) {
   const [tab] = await chrome.tabs.query({ active: true, windowId: job.windowId });
+  if(tab&&tab.id===job.tabId&&expectedUrl&&tab.url!==expectedUrl&&job.pages.at(-1)?.scope==="Cart"){
+    const before=new URL(expectedUrl),after=new URL(tab.url);
+    if(before.origin===after.origin&&before.pathname===after.pathname&&before.hash===after.hash){
+      const flow=await send(job,{type:"NB_FLOW_INFO"});
+      if(flow?.stage==="Cart")return tab;
+    }
+  }
   if (!tab || tab.id !== job.tabId || (expectedUrl && tab.url !== expectedUrl)) {
     throw new Error("The audited tab changed. Start a new scan on the intended page.");
   }
@@ -174,6 +181,7 @@ async function analyze(job,page,elements,data,y,seen) {
     const section=addEvidence(page,i===0?data:"",y);
     section.elements=batch.length;
     job.requests++;
+    if(page.scope==="Cart")await progress(job,"Analyzing cart evidence "+(i+batch.length)+"/"+fresh.length+"…");
     await save(job,`Analyzing ${page.scope.toLowerCase()} evidence ${i+batch.length}/${fresh.length}...`);
     const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),28000);
     try {
@@ -294,10 +302,41 @@ async function scanPurchase(job,url,scope="Page"){
   }
   return page;
 }
+async function progress(job,text,final=false){
+  await send(job,{type:"NB_CART_PROGRESS",text,final});
+}
+async function waitCart(job,inline){
+  let previous=0,answered=false,empty=false;
+  for(let i=0;i<30;i++){
+    await activeTab(job);
+    const state=await send(job,{type:"NB_CART_READY"});
+    if(state?.error)throw Error("Cart reader: "+state.error);
+    if(state){
+      answered=true;
+      if(!inline&&state.stage!=="Cart")throw Error("Cart redirected to a different page. Check login or site verification.");
+      if(state.count>0&&state.count===previous)return state;
+      if(state.empty&&!state.count&&empty)return state;
+      previous=state.count;empty=state.empty;
+    }
+    if(i===0||i===10||i===20){
+      await save(job,"Waiting for cart items to load…");
+      await progress(job,"Waiting for cart items to load…");
+    }
+    await delay(350);
+  }
+  if(!answered)throw Error("Cart reader did not respond. Reload NoBait and refresh the cart.");
+  return {count:previous,empty:false};
+}
 async function scanCart(job,url,inline=false){
   const page=newPage("Cart",url);job.pages.push(page);
   const seen=new Set(),collected=new Map();let started=false,finished=false,limited=false,virtualized=false,firstImage="",startY=0;
   try{
+    const ready=await waitCart(job,inline);
+    const current=await activeTab(job);
+    if(new URL(current.url).origin!==new URL(url).origin)throw Error("Cart changed sites.");
+    page.url=url=current.url;
+    if(ready.empty&&!ready.count){page.complete=true;page.reason="The storefront reports an empty cart.";return page;}
+    await progress(job,"Found "+ready.count+" cart rows. Checking the full list…");
     let view=await send(job,{type:"NB_CART_START",inline});
     if(!view)throw Error("Cart content script did not respond.");
     started=true;startY=view.position;firstImage=inline?"":await screenshot(job,url);
@@ -315,6 +354,7 @@ async function scanCart(job,url,inline=false){
       await save(job,`Checking cart area ${i+1}; ${page.cartItems} item rows found...`);
       page.visited++;
       await collect();
+      await progress(job,"Reading cart · "+page.cartItems+" item rows found · area "+page.visited);
       limited=limited||!!view.limited;virtualized=virtualized||!!view.virtualized;
       if(limited)break;
       if(view.atEnd){
@@ -331,7 +371,10 @@ async function scanCart(job,url,inline=false){
       if(!view)throw Error("Could not continue cart scrolling.");
       if(view.index===prev.index && view.position<=prev.position && !view.atEnd){page.reason="Cart stopped scrolling before reaching the end.";break;}
     }
-    if(collected.size)await analyze(job,page,[...collected.values()],firstImage,startY,seen);
+    if(collected.size){
+      await progress(job,"Analyzing "+page.cartItems+" cart rows and related controls…");
+      await analyze(job,page,[...collected.values()],firstImage,startY,seen);
+    }
     page.complete=finished&&!limited&&!virtualized&&page.cartItems>0&&seen.size===collected.size;
     page.reason+=(page.reason?" ":"")+`${page.cartItems} distinct observed cart item rows; ${seen.size}/${collected.size} cart evidence elements analyzed.`;
     if(!finished)page.reason+=" Scroll safety limit or unrecognized scroll area.";
@@ -345,6 +388,8 @@ async function scanCart(job,url,inline=false){
       await activeTab(job,url);
       if(started)await send(job,{type:"NB_CART_RESTORE"});
       if(page.findings.length)await send(job,{type:"HIGHLIGHT_FINDINGS",findings:page.findings});
+      await progress(job,page.failed?page.reason:page.cartItems?
+        page.cartItems+" cart rows found · "+page.uniqueElements+" evidence elements analyzed.":page.reason,true);
     }catch(_){}
     await save(job);
   }
@@ -366,13 +411,19 @@ async function openStage(job,target,scope){
   try{
     tab=await chrome.tabs.create({url:u.href,active:true,windowId:job.windowId,openerTabId:original.id});
     job.tabId=tab.id;job.openedTabs.push(tab.id);
-    for(let i=0;i<30;i++){
+    for(let i=0;i<60;i++){
       await delay(300);
       const t=await activeTab(job);
-      if(t.status!=="complete"||!/^https?:\/\//i.test(t.url||""))continue;
+      if(!/^https?:\/\//i.test(t.url||""))continue;
       if(new URL(t.url).origin!==origin||/\/(?:signin|sign-in|login|auth|challenge|captcha)(?:\/|$)/i.test(new URL(t.url).pathname))throw Error(scope+" needs login/verification or redirected to a different origin.");
+      if(i===10||i===30){
+        try{await chrome.scripting.executeScript({target:{tabId:t.id},files:["content.js"]});}catch(_){}
+      }
       const flow=await send(job,{type:"NB_FLOW_INFO"});
-      if(flow?.stage===scope)return {id:t.id,url:t.url,flow};
+      if(flow?.stage===scope){
+        if(scope==="Cart")await progress(job,"Cart opened. Checking for items…");
+        return {id:t.id,url:t.url,flow};
+      }
       // Rendering may not yet have finished, so allow a short retry window.
     }
     throw Error(scope+" did not open as a recognizable "+scope.toLowerCase()+" page.");
@@ -385,8 +436,32 @@ async function openStage(job,target,scope){
 async function activate(job,tab){
   await activeTab(job);
   if(job.tabId!==tab.id){await chrome.tabs.update(tab.id,{active:true});job.tabId=tab.id;}
-  return activeTab(job,tab.url);
+  const current=await activeTab(job);
+  if(current.url!==tab.url){
+    const flow=await send(job,{type:"NB_FLOW_INFO"});
+    if(new URL(current.url).origin!==new URL(tab.url).origin||flow?.stage!=="Cart")throw Error("Cart changed to another page.");
+    tab.url=current.url;
+  }
+  return current;
 }
+async function presentPageSummary(job,page){
+  const local={pages:[page]};
+  summarize(local);
+  const findings=page.findings.filter(f=>f.pattern!=="Optional charge to review")
+    .map(({pattern,explanation,severity})=>({pattern,explanation,severity}));
+  await activeTab(job,page.url);
+  await save(job,"Page results ready. The scan continues automatically in 10 seconds.");
+  let timeout;
+  try{
+    await Promise.race([
+      send(job,{type:"NB_PAGE_SUMMARY",findings,charges:local.savings,total:local.totalPaise,
+        analyzed:page.uniqueElements,complete:page.complete,reason:page.reason}),
+      new Promise(resolve=>{timeout=setTimeout(resolve,12000);})
+    ]);
+  }finally{clearTimeout(timeout);}
+  await activeTab(job,page.url);
+}
+
 async function audit(tabId,windowId){
   const job={tabId,windowId,originTabId:tabId,openedTabs:[],status:"running",pages:[],requests:0,
     originalUrl:"",cartStatus:"Pending",checkoutStatus:"Pending",message:"Preparing focused scan..."};
@@ -406,6 +481,7 @@ async function audit(tabId,windowId){
     else{
       const page=await scanPurchase(job,initial.url,flow.stage==="Checkout"?"Checkout":"Page");
       if(page.failed)throw Error("Purchase analysis failed: "+page.reason);
+      if(flow.stage==="Page")await presentPageSummary(job,page);
       if(flow.stage==="Checkout"){
         checkoutScanned=true;
         const current=await send(job,{type:"NB_FLOW_INFO"});
@@ -455,7 +531,7 @@ async function audit(tabId,windowId){
     if(cart){
       await activate(job,cart);
       const result=await scanCart(job,cart.url);
-      job.cartStatus=result.complete?"Full recognized cart checked.":"Cart incomplete: "+result.reason;
+      job.cartStatus=result.complete?(result.cartItems?"Full recognized cart checked.":"Cart is empty."):"Cart incomplete: "+result.reason;
     }else if(inlineSource){
       await activate(job,inlineSource);
       let inline=inlineSource.flow.inlineCart;
